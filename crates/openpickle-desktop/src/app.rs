@@ -1,6 +1,7 @@
 //! The root view: shows sign-in or the signed-in sections, and applies what the backend
 //! reports.
 
+use openpickle_api::attachment::AttachmentFile;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -131,6 +132,14 @@ pub struct Shell {
 }
 
 impl Shell {
+    /// The chat screen, once signed in.
+    pub fn chat(&self) -> Option<Entity<ChatView>> {
+        match &self.screen {
+            Screen::Chat(chat) => Some(chat.clone()),
+            _ => None,
+        }
+    }
+
     pub fn new(
         commands: UnboundedSender<Command>,
         mut updates: UnboundedReceiver<Update>,
@@ -417,7 +426,7 @@ impl Shell {
                         );
                     });
                     if self.tab == Tab::Chat && !self.searching() {
-                        window.focus(&chat.focus_handle(cx));
+                        window.focus(&chat.focus_handle(cx), cx);
                     }
                 }
                 self.show_active_task(cx);
@@ -436,7 +445,7 @@ impl Shell {
                     match action {
                         PrimaryAction::Search => self.open_search(window, cx),
                         PrimaryAction::Ask { text, offer } => {
-                            self.send(&text, Some(offer), None, cx)
+                            self.send(&text, Some(offer), None, Vec::new(), cx)
                         }
                     }
                 }
@@ -874,7 +883,7 @@ impl Shell {
             };
             this.commands.send(command).ok();
         }));
-        window.focus(&login.focus_handle(cx));
+        window.focus(&login.focus_handle(cx), cx);
         self.screen = Screen::Login(login);
         cx.notify();
     }
@@ -887,7 +896,11 @@ impl Shell {
         let chat = cx.new(|cx| ChatView::new(pictures, cx));
         self._screen_events = Some(
             cx.subscribe_in(&chat, window, |this, _, event, window, cx| match event {
-                ChatEvent::Send { text, reply_to } => this.send(text, None, reply_to.clone(), cx),
+                ChatEvent::Send {
+                    text,
+                    reply_to,
+                    files,
+                } => this.send(text, None, reply_to.clone(), files.clone(), cx),
                 ChatEvent::Search => this.open_search(window, cx),
                 ChatEvent::Menu => this.open_drawer(window, cx),
                 ChatEvent::Invite => this.open_invite(window, cx),
@@ -906,7 +919,7 @@ impl Shell {
                 }
             }),
         );
-        window.focus(&chat.focus_handle(cx));
+        window.focus(&chat.focus_handle(cx), cx);
         self.screen = Screen::Chat(chat);
         cx.notify();
     }
@@ -942,7 +955,7 @@ impl Shell {
                                     this.open_room("", window, cx);
                                 } else {
                                     this.open_tab(Tab::Chat, window, cx);
-                                    this.send(text, Some(offer.clone()), None, cx);
+                                    this.send(text, Some(offer.clone()), None, Vec::new(), cx);
                                 }
                             }
                             ExploreEvent::Shown(offers) => {
@@ -1119,7 +1132,7 @@ impl Shell {
                 _ => chat.focus_handle(cx),
             }
         };
-        window.focus(&focus);
+        window.focus(&focus, cx);
         self.report_reading(window);
         cx.notify();
     }
@@ -1150,7 +1163,7 @@ impl Shell {
                 DrawerEvent::Close => this.close_over(window, cx),
             }),
         );
-        window.focus(&drawer.focus_handle(cx));
+        window.focus(&drawer.focus_handle(cx), cx);
         self.set_over(Some(Over::Drawer(drawer)));
         self.commands.send(Command::LoadPhoneCalls).ok();
         self.report_reading(window);
@@ -1210,7 +1223,7 @@ impl Shell {
             window,
             |this, _, TaskEvent::Close, window, cx| this.close_over(window, cx),
         ));
-        window.focus(&view.focus_handle(cx));
+        window.focus(&view.focus_handle(cx), cx);
         self.set_over(Some(Over::Task(view)));
         self.report_reading(window);
         if self
@@ -1272,7 +1285,7 @@ impl Shell {
                     }
                 }),
             );
-        window.focus(&view.focus_handle(cx));
+        window.focus(&view.focus_handle(cx), cx);
         self.set_over(Some(Over::Phone(view)));
         if let Some(call_id) = call_id {
             self.request_phone_call(&call_id, cx);
@@ -1291,7 +1304,7 @@ impl Shell {
             window,
             |this, _, InviteEvent::Close, window, cx| this.close_over(window, cx),
         ));
-        window.focus(&sheet.focus_handle(cx));
+        window.focus(&sheet.focus_handle(cx), cx);
         self.set_over(Some(Over::Invite(sheet)));
         self.report_reading(window);
         self.commands.send(Command::LoadSocial).ok();
@@ -1346,7 +1359,7 @@ impl Shell {
                 search
             }
         };
-        window.focus(&search.focus_handle(cx));
+        window.focus(&search.focus_handle(cx), cx);
         self._over_events = None;
         let was_open = self.searching();
         self.set_over(Some(Over::Search));
@@ -1514,7 +1527,7 @@ impl Shell {
                 }
             },
         ));
-        window.focus(&preview.focus_handle(cx));
+        window.focus(&preview.focus_handle(cx), cx);
         self.set_over(Some(Over::Attachment(preview.clone())));
         preview.update(cx, |view, cx| {
             if download_now {
@@ -1548,7 +1561,7 @@ impl Shell {
             self.after_primary = None;
             if let Screen::Chat(chat) = &self.screen {
                 chat.update(cx, |chat, cx| chat.set_can_send(self.can_send, cx));
-                window.focus(&chat.focus_handle(cx));
+                window.focus(&chat.focus_handle(cx), cx);
             }
             self.notice =
                 Some("OpenPickle has stopped. Reopen the app to load this conversation.".into());
@@ -1582,6 +1595,7 @@ impl Shell {
         text: &str,
         offer: Option<String>,
         reply_to: Option<Arc<ReplyTo>>,
+        files: Vec<AttachmentFile>,
         cx: &mut Context<Self>,
     ) {
         if !self.can_send || self.opening_room.is_some() {
@@ -1595,6 +1609,13 @@ impl Shell {
             .duration_since(UNIX_EPOCH)
             .map_or(0., |elapsed| elapsed.as_secs_f64());
         let mut message = convert::outgoing(id.clone(), text, UNCONFIRMED_SEQ + self.sent, now);
+        for file in &files {
+            message
+                .parts
+                .push(Part::Bubble(Arc::new(crate::content::plain_text(
+                    &format!("Attachment: {}", file.name()),
+                ))));
+        }
         message.decorations.quote = reply_to.as_deref().map(convert::quoted_reply).map(Arc::new);
         let first_changed = upsert(&mut self.messages, &mut self.message_seqs, message);
         if let Some(offer) = &offer {
@@ -1606,6 +1627,7 @@ impl Shell {
             text: text.to_owned(),
             offer,
             reply_to,
+            files,
         };
         if self.commands.send(command).is_err() {
             let _ = mark_not_sent(&mut self.messages, &id, "Not sent. OpenPickle has stopped.");
@@ -1908,6 +1930,45 @@ mod tests {
         shell.read_with(cx, |shell, _| {
             let parts = &shell.messages.last().unwrap().parts;
             assert_eq!(parts.last(), Some(&Part::Task("Not sent.".into())));
+        });
+    }
+
+    #[gpui::test]
+    fn file_only_send_keeps_its_name_pending_and_on_failure(cx: &mut gpui::TestAppContext) {
+        let (commands, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let (updates, received) = futures::channel::mpsc::unbounded();
+        updates
+            .unbounded_send(Update::Conversation {
+                room_id: "primary".into(),
+                is_character: true,
+                can_send: true,
+                name: "Pickle".into(),
+                avatar: None,
+                messages: Vec::new(),
+            })
+            .unwrap();
+        let (shell, cx) =
+            cx.add_window_view(|window, cx| Shell::new(commands, received, window, cx));
+        shell.update(cx, |shell, cx| {
+            shell.send("", None, None, vec![AttachmentFile::new("notes.txt", vec![1]).unwrap()], cx);
+            assert!(matches!(shell.messages[0].parts.as_slice(), [Part::Bubble(body)] if body.text.contains("notes.txt")));
+        });
+        let id = std::iter::from_fn(|| sent.try_recv().ok())
+            .find_map(|command| match command {
+                Command::Send { id, files, .. } if files.len() == 1 => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        updates
+            .unbounded_send(Update::SendFailed {
+                room_id: "primary".into(),
+                id,
+                reason: "Not sent.".into(),
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| {
+            assert!(matches!(shell.messages[0].parts.as_slice(), [Part::Bubble(body), Part::Task(reason)] if body.text.contains("notes.txt") && &**reason == "Not sent."));
         });
     }
 
@@ -2419,7 +2480,9 @@ mod tests {
             .unwrap();
         let (shell, cx) =
             cx.add_window_view(|window, cx| Shell::new(commands, received, window, cx));
-        shell.update(cx, |shell, cx| shell.send("pending", None, None, cx));
+        shell.update(cx, |shell, cx| {
+            shell.send("pending", None, None, Vec::new(), cx)
+        });
         let id = std::iter::from_fn(|| sent.try_recv().ok())
             .find_map(|command| match command {
                 Command::Send { id, .. } => Some(id),
