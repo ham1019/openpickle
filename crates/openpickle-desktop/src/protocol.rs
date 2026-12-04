@@ -140,6 +140,8 @@ pub enum Update {
         room_id: String,
         messages: Vec<Message>,
     },
+    /// The character replied just now. Sent once per reply, and not for what was caught up on.
+    Replied,
     /// The message the UI sent under this id did not reach the server. The text says why.
     SendFailed {
         room_id: String,
