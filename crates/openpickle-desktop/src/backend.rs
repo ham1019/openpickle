@@ -864,6 +864,11 @@ struct Live {
     shown_from_disk: HashSet<&'static str>,
     pictures: PictureFetches,
     marked_read: i64,
+    /// The last message of the character's room when the stream was opened. What the stream
+    /// repeats up to here is not a new reply.
+    replies_after: i64,
+    /// The replies the window was told about.
+    announced_replies: HashSet<String>,
 }
 
 fn save_refresh_if_active(
@@ -940,6 +945,8 @@ fn start_conversation(
         shown_from_disk: HashSet::new(),
         pictures: PictureFetches::new(account_active),
         marked_read: 0,
+        replies_after: 0,
+        announced_replies: HashSet::new(),
     };
     live.send_startup_conversation();
     Ok(live)
@@ -1376,9 +1383,28 @@ impl Live {
         // Open the stream first so nothing that happens during the catch-up is missed.
         let events: EventStream = Box::pin(self.client.events().await?);
         self.find_room().await?;
+        self.replies_after = self
+            .known_room(&self.character_room)
+            .map_or(0, |room| room.last_seq);
         self.catch_up().await?;
         self.refresh_identity().await;
         Ok(events)
+    }
+
+    /// Tells the window about a reply the stream brought, unless it was there before the
+    /// stream or was told already. The window may show another room.
+    fn announce_reply(&mut self, id: &str, seq: i64) {
+        // An older message can come again under a new sequence number.
+        let known_before = self.is_open_character()
+            && self
+                .conversation
+                .items
+                .get(id)
+                .is_some_and(|known| known.seq <= self.replies_after);
+        if seq > self.replies_after && !known_before && self.announced_replies.insert(id.to_owned())
+        {
+            self.send(Update::Replied);
+        }
     }
 
     /// Refreshes the authoritative roster and reconciles the visible room. An explicit room
@@ -1555,6 +1581,9 @@ impl Live {
     }
 
     fn handle(&mut self, event: PickleEvent) {
+        if let PickleEvent::Chat(ChatEvent::Assistant { id, seq, .. }) = &event {
+            self.announce_reply(id, *seq);
+        }
         match event {
             PickleEvent::Usage(usage) => {
                 if let Some(data) = &mut self.profile {
@@ -3138,6 +3167,8 @@ mod tests {
             shown_from_disk: HashSet::new(),
             pictures: PictureFetches::new(account_active),
             marked_read: 0,
+            replies_after: 0,
+            announced_replies: HashSet::new(),
         };
         (live, received)
     }
@@ -4049,6 +4080,66 @@ mod tests {
         assert!(picture_file("https://img.example/avatars/u1/face.JPG").ends_with(".JPG"));
         // An address without a usable extension is taken to be a PNG.
         assert!(picture_file("https://img.example/avatars/u1").ends_with(".png"));
+    }
+
+    #[tokio::test]
+    async fn only_a_new_live_reply_is_announced_and_only_once() {
+        let server = HistoryServer::start();
+        let (mut live, mut received) = fixture_live("announce-reply", &server);
+        let reply = |id: &str, seq: i64| {
+            PickleEvent::Chat(ChatEvent::Assistant {
+                role: "assistant".to_owned(),
+                id: id.to_owned(),
+                text: "<bubble>fixture</bubble>".to_owned(),
+                at: 1.0,
+                seq,
+                channel: "chat".to_owned(),
+                parts: vec![0],
+                prev_seq: seq - 1,
+            })
+        };
+        let mut announced = |live: &mut Live, event: PickleEvent| {
+            live.handle(event);
+            let mut count = 0;
+            while let Ok(update) = received.try_recv() {
+                count += usize::from(matches!(update, Update::Replied));
+            }
+            count
+        };
+        live.replies_after = 10;
+
+        // What the stream repeats when it opens is old, also under a new sequence number.
+        assert_eq!(announced(&mut live, reply("old", 10)), 0);
+        assert_eq!(announced(&mut live, reply("old", 11)), 0);
+        // The user's own message is not a reply.
+        let own = PickleEvent::Chat(ChatEvent::User {
+            role: "user".to_owned(),
+            id: "own".to_owned(),
+            text: "fixture".to_owned(),
+            at: 1.0,
+            seq: 12,
+            channel: "chat".to_owned(),
+            prev_seq: None,
+        });
+        assert_eq!(announced(&mut live, own), 0);
+        // A reply is announced once, however often it arrives.
+        assert_eq!(announced(&mut live, reply("new", 13)), 1);
+        assert_eq!(announced(&mut live, reply("new", 13)), 0);
+        assert_eq!(announced(&mut live, reply("new", 14)), 0);
+        // Catching up can bring a new reply before the stream does.
+        let item = serde_json::json!({
+            "role": "assistant", "id": "both", "text": "fixture", "at": 1.0, "seq": 15
+        });
+        let changed = live.conversation.apply(
+            vec![serde_json::from_value(item).unwrap()],
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(changed.len(), 1);
+        assert_eq!(announced(&mut live, reply("both", 15)), 1);
+        // The window shows another room.
+        live.conversation = Conversation::load(&live.store, "peer");
+        assert_eq!(announced(&mut live, reply("elsewhere", 16)), 1);
     }
 
     #[test]

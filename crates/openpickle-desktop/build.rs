@@ -18,4 +18,11 @@ fn main() {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
     }
+    println!("cargo:rerun-if-changed=windows/OpenPickle.rc");
+    println!("cargo:rerun-if-changed=windows/OpenPickle.ico");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_resource::compile("windows/OpenPickle.rc", embed_resource::NONE)
+            .manifest_optional()
+            .unwrap();
+    }
 }

@@ -137,8 +137,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let activation =
-            cx.observe_window_activation(window, |this, window, _| this.report_reading(window));
+        let activation = cx.observe_window_activation(window, |this, window, _| {
+            if window.is_window_active() {
+                crate::attention::clear(window);
+            }
+            this.report_reading(window);
+        });
         // The backend takes the chat to be out of sight until told otherwise, and the
         // observer only reports changes.
         commands
@@ -489,6 +493,7 @@ impl Shell {
                     }
                 }
             }
+            Update::Replied => crate::attention::request(window),
             Update::SendFailed {
                 room_id,
                 id,
