@@ -3,3 +3,9 @@ target/
 # Decoded captures hold bearer tokens and personal data.
 .capture/
 *.proxymanlogv2
+
+# Local work notes and Pickle chat logs; they hold personal data.
+AGENTS.md
+task.md
+chat_history/
+docs/261203_피클_대화로그.md
